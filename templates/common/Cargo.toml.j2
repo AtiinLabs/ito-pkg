@@ -7,5 +7,5 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-# The ABI 3 SDK, pinned to a commit so builds are reproducible. Commit Cargo.lock as well.
-ito-rs = { git = "https://github.com/AtiinLabs/ito-rs", rev = "213ccaa26b7d7c3bc68f5399ba12ef8414f187a9" }
+# SDK 0.11.0 (ABI 3). Keep the revision and Cargo.lock for reproducible builds.
+ito-rs = { git = "https://github.com/AtiinLabs/ito-rs", rev = "1099ef6f47ee9d1b9eddd73ff3ae408747348e9f" }

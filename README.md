@@ -26,9 +26,9 @@ ito-pkg new my-manga-source -t manga
 ```
 
 This creates a new directory with:
-- `Cargo.toml`: Configured for `cdylib` compilation.
+- `Cargo.toml`: Configured for `cdylib` compilation and pinned to ito-rs 0.11.0 (ABI 3).
 - `Cargo.lock`: Generated with `cargo generate-lockfile`, because `pack` builds with `--locked`.
-- `manifest.json`: Plugin metadata.
+- `manifest.json`: Plugin metadata with a minimum Ito version of `1.7.0`.
 - `src/lib.rs`: Starter code implementing the provider trait.
 
 ### 2. Develop Your Plugin
