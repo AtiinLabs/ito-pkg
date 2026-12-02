@@ -5,8 +5,11 @@ A CLI tool for developing, packaging, and hosting plugins for the Ito applicatio
 ## Installation
 
 ```bash
-cargo install --path .
+rustup target add wasm32-unknown-unknown
+cargo install --locked --git https://github.com/AtiinLabs/ito-pkg
 ```
+
+For a complete scaffold, test, and install walkthrough, start with the [Ito Plugin Docs](https://atiinlabs.github.io/ito-rs/).
 
 ## Usage
 
@@ -35,7 +38,7 @@ This creates a new directory with:
 
 Navigate to your plugin directory and implement the required trait methods in `src/lib.rs`.
 
-Add an icon to your plugin by placing an `icon.png` file in the project root.
+To give your plugin an icon, place an optional `icon.png` in the project root.
 
 ### 3. Package the Plugin
 
@@ -51,8 +54,8 @@ The build runs `cargo build --locked`, so it fails instead of re-resolving a sta
 module is built for ABI `n`.
 
 Output:
-- `target/wasm32-unknown-unknown/release/<name>.wasm`: The compiled binary.
-- `<name>.ito`: The final distributable package containing the Wasm binary, manifest, and icon.
+- `target/wasm32-unknown-unknown/release/<crate_name>.wasm`: The compiled binary. Cargo replaces dashes in the crate name with underscores here.
+- `<name>.ito`: The distributable package containing the Wasm binary, manifest, and an icon if provided.
 
 `pack` reads the compiled module and records in the packaged manifest (not in your
 `manifest.json`) what Ito needs to know before running it:
@@ -60,7 +63,7 @@ Output:
 - `abi`: the ABI version the plugin was built for (its `ito_abi_version` export; 1 for plugins
   built before the export existed).
 - `kinds`: the media kinds the plugin serves (`manga`, `anime`, `novel`), from its
-  `ito_supported_kinds` export, which ABI 2 plugins must have. `type` stays your primary kind
+  `ito_supported_kinds` export, which ABI 2 and later plugins must have. `type` stays your primary kind
   when it is one of them and becomes the first otherwise; older plugins serve their `type` alone.
 - `imports`: every host function the plugin imports, as `module.name`.
 - `sdk`: the ito-rs version from `Cargo.lock`.
