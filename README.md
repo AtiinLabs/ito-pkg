@@ -54,7 +54,7 @@ The build runs `cargo build --locked`, so it fails instead of re-resolving a sta
 module is built for ABI `n`.
 
 Output:
-- `target/wasm32-unknown-unknown/release/<crate_name>.wasm`: The compiled binary. Cargo replaces dashes in the crate name with underscores here.
+- The compiled `cdylib` Wasm artifact at the path reported by Cargo. `pack` honors workspace build directories, `CARGO_TARGET_DIR`, and `[lib] name`.
 - `<name>.ito`: The distributable package containing the Wasm binary, manifest, and an icon if provided.
 
 `pack` reads the compiled module and records in the packaged manifest (not in your
