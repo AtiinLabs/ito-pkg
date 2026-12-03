@@ -1,10 +1,11 @@
 use crate::models::{CargoLock, CargoToml, PluginManifest};
 use crate::wasm::WasmInterface;
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use zip::write::SimpleFileOptions;
 
 pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()> {
@@ -26,29 +27,7 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
     tracing::info!("Found plugin: {}", plugin_name);
 
     tracing::info!("Building plugin...");
-    let status = Command::new("cargo")
-        .arg("build")
-        .arg("--locked")
-        .arg("--target")
-        .arg("wasm32-unknown-unknown")
-        .arg("--release")
-        .current_dir(&plugin_dir)
-        .status()
-        .context("Failed to run cargo build")?;
-
-    if !status.success() {
-        bail!("Cargo build failed with status {:?}", status);
-    }
-
-    let wasm_file = plugin_dir
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join(format!("{}.wasm", plugin_name.replace("-", "_")));
-
-    if !wasm_file.exists() {
-        bail!("Compiled Wasm file not found at {:?}", wasm_file);
-    }
+    let wasm_file = build_wasm(&plugin_dir, &cargo_toml_path, &plugin_name)?;
 
     // Look for manifest.json
     let mut manifest_file = plugin_dir.join("manifest.json");
@@ -81,7 +60,7 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
     // repository index can't disagree with it.
     let mut wasm_content = Vec::new();
     File::open(&wasm_file)
-        .context("Failed to open Wasm file")?
+        .with_context(|| format!("Failed to open Cargo artifact {}", wasm_file.display()))?
         .read_to_end(&mut wasm_content)
         .context("Failed to read wasm content")?;
     let interface = WasmInterface::inspect(&wasm_content, expected_abi)
@@ -144,6 +123,109 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
         output_file.display()
     );
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "reason", rename_all = "kebab-case")]
+enum CargoMessage {
+    CompilerArtifact {
+        manifest_path: PathBuf,
+        target: CargoTarget,
+        filenames: Vec<PathBuf>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct CargoTarget {
+    crate_types: Vec<String>,
+}
+
+fn build_wasm(plugin_dir: &Path, manifest_path: &Path, plugin_name: &str) -> Result<PathBuf> {
+    let selected_manifest = manifest_path
+        .canonicalize()
+        .context("Failed to resolve the plugin Cargo.toml")?;
+    let mut cargo = Command::new("cargo")
+        .args([
+            "build",
+            "--locked",
+            "--lib",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--message-format=json-render-diagnostics",
+        ])
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .args(["--package", plugin_name])
+        .current_dir(plugin_dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("Failed to run cargo build")?;
+    let stdout = cargo.stdout.take().context("Missing Cargo build output")?;
+    let artifact = cargo_wasm_artifact(BufReader::new(stdout), &selected_manifest);
+    let status = cargo.wait().context("Failed to wait for cargo build")?;
+    if !status.success() {
+        bail!("Cargo build failed with status {status}");
+    }
+    artifact
+}
+
+fn cargo_wasm_artifact(mut output: impl BufRead, selected_manifest: &Path) -> Result<PathBuf> {
+    let mut line = String::new();
+    let mut artifact = None;
+    let mut ambiguous = false;
+    loop {
+        line.clear();
+        if output
+            .read_line(&mut line)
+            .context("Failed to read Cargo build output")?
+            == 0
+        {
+            break;
+        }
+        let Ok(CargoMessage::CompilerArtifact {
+            manifest_path,
+            target,
+            filenames,
+        }) = serde_json::from_str(&line)
+        else {
+            // Cargo can interleave output from tools that do not write JSON.
+            continue;
+        };
+        if !target.crate_types.iter().any(|kind| kind == "cdylib")
+            || (manifest_path != selected_manifest
+                && !manifest_path
+                    .canonicalize()
+                    .is_ok_and(|path| path == selected_manifest))
+        {
+            continue;
+        }
+        // Fresh build messages still identify the artifact from this invocation.
+        for filename in filenames.into_iter().filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "wasm")
+        }) {
+            if let Some(selected) = &artifact {
+                ambiguous |= selected != &filename;
+            } else {
+                artifact = Some(filename);
+            }
+        }
+    }
+    if ambiguous {
+        bail!(
+            "Cargo reported multiple Wasm artifacts for {}",
+            selected_manifest.display()
+        );
+    }
+    artifact.with_context(|| {
+        format!(
+            "Cargo did not report a cdylib Wasm artifact for {}",
+            selected_manifest.display()
+        )
+    })
 }
 
 /// The ito-rs version the plugin was built with, from the nearest Cargo.lock: "ito-rs 0.1.0" for a
