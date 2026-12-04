@@ -47,6 +47,8 @@ pub const HOST_IMPORTS: &[(&str, &[&str])] = &[
     ),
     ("ito:core/script", &["eval_v1", "read_v1"]),
     ("ito:core/protected", &["call_v1", "read_v1"]),
+    ("ito:core/cookies", &["call_v1", "read_v1"]),
+    ("ito:core/verify", &["call_v1", "read_v1"]),
 ];
 
 /// The export the SDK adds with the plugin's ABI version.
@@ -314,6 +316,8 @@ mod tests {
             (import "ito:core/net" "fetch_v3" (func (param i32 i32) (result i32)))
             (import "ito:core/script" "eval_v1" (func (param i32 i32) (result i32)))
             (import "ito:core/protected" "call_v1" (func (param i32 i32) (result i32)))
+            (import "ito:core/cookies" "call_v1" (func (param i32 i32) (result i32)))
+            (import "ito:core/verify" "read_v1" (func (param i32 i32) (result i32)))
             (func (export "ito_abi_version") (result i32) i32.const 3)
             "#,
         )?;
@@ -322,13 +326,15 @@ mod tests {
         assert_eq!(
             interface.import_names(),
             vec![
+                "ito:core/cookies.call_v1",
                 "ito:core/html.parse",
                 "ito:core/net.fetch_batch",
                 "ito:core/net.fetch_read",
                 "ito:core/net.fetch_v2",
                 "ito:core/net.fetch_v3",
                 "ito:core/protected.call_v1",
-                "ito:core/script.eval_v1"
+                "ito:core/script.eval_v1",
+                "ito:core/verify.read_v1"
             ]
         );
         assert!(interface.unknown_imports().is_empty());
