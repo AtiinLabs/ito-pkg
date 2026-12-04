@@ -10,7 +10,17 @@ use wasmparser::{
 /// The host functions an Ito host provides, by module. Keep in step with ito-runner's import
 /// table (`WasmBridge.buildImportTable`): a plugin importing anything else can't load.
 pub const HOST_IMPORTS: &[(&str, &[&str])] = &[
-    ("ito:core/net", &["fetch", "fetch_v2", "fetch_batch", "fetch_read"]),
+    (
+        "ito:core/net",
+        &[
+            "fetch",
+            "fetch_v2",
+            "fetch_batch",
+            "fetch_v3",
+            "fetch_batch_v3",
+            "fetch_read",
+        ],
+    ),
     (
         "ito:core/html",
         &[
@@ -35,6 +45,8 @@ pub const HOST_IMPORTS: &[(&str, &[&str])] = &[
             "webview_read_result",
         ],
     ),
+    ("ito:core/script", &["eval_v1", "read_v1"]),
+    ("ito:core/protected", &["call_v1", "read_v1"]),
 ];
 
 /// The export the SDK adds with the plugin's ABI version.
@@ -299,6 +311,9 @@ mod tests {
             (import "ito:core/html" "parse" (func (param i32 i32) (result i32)))
             (import "ito:core/net" "fetch_read" (func (param i32)))
             (import "ito:core/net" "fetch_batch" (func (param i32 i32) (result i32)))
+            (import "ito:core/net" "fetch_v3" (func (param i32 i32) (result i32)))
+            (import "ito:core/script" "eval_v1" (func (param i32 i32) (result i32)))
+            (import "ito:core/protected" "call_v1" (func (param i32 i32) (result i32)))
             (func (export "ito_abi_version") (result i32) i32.const 3)
             "#,
         )?;
@@ -310,7 +325,10 @@ mod tests {
                 "ito:core/html.parse",
                 "ito:core/net.fetch_batch",
                 "ito:core/net.fetch_read",
-                "ito:core/net.fetch_v2"
+                "ito:core/net.fetch_v2",
+                "ito:core/net.fetch_v3",
+                "ito:core/protected.call_v1",
+                "ito:core/script.eval_v1"
             ]
         );
         assert!(interface.unknown_imports().is_empty());
