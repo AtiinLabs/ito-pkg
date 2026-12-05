@@ -1,4 +1,5 @@
 use crate::models::{PluginManifest, RepoIndex, RepoPackage};
+use crate::wasm::require_min_app_version;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -14,15 +15,32 @@ fn read_manifest(path: &Path) -> Option<PluginManifest> {
     serde_json::from_str(&content).ok()
 }
 
-/// Fails if any package in `input` has a manifest without an `abi`.
-fn require_abi_in_every_package(input: &Path) -> Result<()> {
+/// Fails if any package in `input` has a manifest without an `abi`, or one that needs Ito 1.9
+/// (it imports the clock or lists features) while allowing an older app to install it.
+fn require_publishable_packages(input: &Path) -> Result<()> {
     for entry in std::fs::read_dir(input).context("Failed to read input directory")? {
         let path = entry.context("Failed to read directory entry")?.path();
-        if path.extension().is_some_and(|ext| ext == "ito")
-            && read_manifest(&path).is_some_and(|manifest| manifest.abi.is_none())
-        {
+        if path.extension().is_none_or(|ext| ext != "ito") {
+            continue;
+        }
+        let Some(manifest) = read_manifest(&path) else {
+            continue;
+        };
+        if manifest.abi.is_none() {
             bail!("{path:?} has a manifest without an abi; build it with `ito-pkg pack`");
         }
+        let features: Vec<&str> = manifest
+            .features
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        require_min_app_version(
+            &manifest.min_app_version,
+            manifest.imports.as_deref().unwrap_or_default(),
+            &features,
+        )
+        .with_context(|| format!("{path:?} can't be published"))?;
     }
     Ok(())
 }
@@ -35,7 +53,7 @@ pub fn build_repo(
     description: &str,
 ) -> Result<()> {
     // Refuse before writing anything, so a refusal leaves no partial repository.
-    require_abi_in_every_package(&input)?;
+    require_publishable_packages(&input)?;
 
     if !output.exists() {
         std::fs::create_dir_all(&output).context("Failed to create output directory")?;
@@ -126,6 +144,7 @@ pub fn build_repo(
                 abi: manifest.abi,
                 sdk: manifest.sdk.clone(),
                 imports: manifest.imports.clone(),
+                features: manifest.features.clone(),
                 archived: manifest.archived,
                 archived_reason: manifest.archived_reason.clone(),
                 archived_date: manifest.archived_date.clone(),
@@ -250,6 +269,71 @@ mod tests {
         let index: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(output.join("index.json"))?)?;
         assert_eq!(index["packages"][0]["abi"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_packages_features_are_indexed_and_absent_ones_are_not() -> Result<()> {
+        let scratch = Scratch::new("repo-features")?;
+        let (input, output) = (scratch.0.join("in"), scratch.0.join("out"));
+        std::fs::create_dir_all(&input)?;
+        let mut featured = manifest("a", Some(3));
+        featured["min_app_version"] = "1.9.0".into();
+        featured["imports"] = serde_json::json!(["ito:core/clock.now_v1"]);
+        featured["features"] = serde_json::json!(["sync_push", "pages"]);
+        write_package(&input, "a", &featured)?;
+        write_package(&input, "b", &manifest("b", Some(3)))?;
+
+        build_repo(input, output.clone(), "R", "https://example.test", "d")?;
+
+        let index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(output.join("index.json"))?)?;
+        for package in index["packages"].as_array().into_iter().flatten() {
+            match package["id"].as_str() {
+                Some("a") => assert_eq!(
+                    package["features"],
+                    serde_json::json!(["sync_push", "pages"])
+                ),
+                Some("b") => assert!(package.get("features").is_none()),
+                other => panic!("unexpected package {other:?}"),
+            }
+        }
+        assert_eq!(index["packages"].as_array().map(Vec::len), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_package_needing_ito_1_9_with_an_older_minimum_is_refused_and_not_published() -> Result<()>
+    {
+        let scratch = Scratch::new("repo-min-version")?;
+        let (input, output) = (scratch.0.join("in"), scratch.0.join("out"));
+        std::fs::create_dir_all(&input)?;
+        write_package(&input, "ok", &manifest("ok", Some(3)))?;
+        let mut clock = manifest("clock", Some(3));
+        clock["imports"] = serde_json::json!(["ito:core/clock.now_v1"]);
+        write_package(&input, "clock", &clock)?;
+
+        let error = build_repo(
+            input.clone(),
+            output.clone(),
+            "R",
+            "https://example.test",
+            "d",
+        )
+        .err()
+        .map(|error| format!("{error:#}"));
+        assert!(
+            error.is_some_and(|message| message.contains("at least 1.9.0")),
+            "expected a refusal naming the minimum version"
+        );
+        assert!(!output.exists());
+
+        std::fs::remove_file(input.join("clock.ito"))?;
+        let mut featured = manifest("featured", Some(3));
+        featured["features"] = serde_json::json!(["actions"]);
+        write_package(&input, "featured", &featured)?;
+        assert!(build_repo(input, output.clone(), "R", "https://example.test", "d").is_err());
+        assert!(!output.exists());
         Ok(())
     }
 }

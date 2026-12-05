@@ -56,6 +56,12 @@ fn assert_artifact(root: &Path, target_dir: &Path, custom_target_dir: Option<&Pa
     let mut archive = ZipArchive::new(fs::File::open(root.join("member/sample-plugin.ito"))?)?;
     let mut wasm = Vec::new();
     archive.by_name("main.wasm")?.read_to_end(&mut wasm)?;
+    // A plugin that implements no 1.9 feature gets the manifest it always did.
+    let mut manifest = String::new();
+    archive
+        .by_name("manifest.json")?
+        .read_to_string(&mut manifest)?;
+    assert!(!manifest.contains("features"), "{manifest}");
     let artifact = target_dir.join("wasm32-unknown-unknown/release/renamed_plugin.wasm");
     assert_eq!(
         wasm,
@@ -115,6 +121,92 @@ fn packs_current_artifact_and_not_a_stale_default_path() -> Result<()> {
         fs::read(&package)?,
         prior_package,
         "failed build must not replace the package"
+    );
+    Ok(())
+}
+
+fn write_clock_plugin(root: &Path, min_app_version: &str) -> Result<PathBuf> {
+    let member = root.join("member");
+    fs::create_dir_all(member.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n",
+    )?;
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"sample-plugin\"\nversion = \"0.1.0\"\n",
+    )?;
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"sample-plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    )?;
+    fs::write(
+        member.join("manifest.json"),
+        format!(
+            r#"{{"id":"com.example.sample","name":"Sample","version":"1.0.0","min_app_version":"{min_app_version}","type":"manga"}}"#
+        ),
+    )?;
+    fs::write(
+        member.join("src/lib.rs"),
+        r#"#[link(wasm_import_module = "ito:core/clock")]
+unsafe extern "C" {
+    fn now_v1() -> i64;
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tick() -> i64 { unsafe { now_v1() } }
+#[unsafe(no_mangle)]
+pub extern "C" fn ito_abi_version() -> i32 { 3 }
+#[unsafe(no_mangle)]
+pub extern "C" fn ito_supported_kinds() -> i32 { 1 }
+#[unsafe(no_mangle)]
+pub extern "C" fn ito_features() -> i32 { 4 }
+"#,
+    )?;
+    Ok(member)
+}
+
+#[test]
+fn a_clock_plugin_needs_a_1_9_manifest_and_records_its_features() -> Result<()> {
+    let temp = ScratchDir::new()?;
+    let root = &temp.0;
+    let member = write_clock_plugin(root, "1.8.0")?;
+
+    let refused = pack(root, None)?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("at least 1.9.0"), "{stderr}");
+    assert!(!member.join("sample-plugin.ito").exists());
+
+    fs::write(
+        member.join("manifest.json"),
+        r#"{"id":"com.example.sample","name":"Sample","version":"1.0.0","min_app_version":"1.9.0","type":"manga"}"#,
+    )?;
+    let packed = pack(root, None)?;
+    assert!(
+        packed.status.success(),
+        "pack failed: {}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let mut archive = ZipArchive::new(fs::File::open(member.join("sample-plugin.ito"))?)?;
+    let mut manifest = String::new();
+    archive
+        .by_name("manifest.json")?
+        .read_to_string(&mut manifest)?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
+    assert_eq!(manifest["features"], serde_json::json!(["actions"]));
+    assert_eq!(
+        manifest["imports"],
+        serde_json::json!(["ito:core/clock.now_v1"])
+    );
+
+    let verified = Command::new(env!("CARGO_BIN_EXE_ito-pkg"))
+        .args(["verify", "--expect-abi", "3"])
+        .arg(member.join("sample-plugin.ito"))
+        .output()?;
+    assert!(
+        verified.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&verified.stderr)
     );
     Ok(())
 }

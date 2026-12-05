@@ -49,7 +49,14 @@ pub const HOST_IMPORTS: &[(&str, &[&str])] = &[
     ("ito:core/protected", &["call_v1", "read_v1"]),
     ("ito:core/cookies", &["call_v1", "read_v1"]),
     ("ito:core/verify", &["call_v1", "read_v1"]),
+    ("ito:core/clock", &["now_v1"]),
 ];
+
+/// The module of the clock import, added in Ito 1.9. Hosts older than that don't provide it.
+const CLOCK_MODULE: &str = "ito:core/clock";
+
+/// The first Ito release that provides the clock import and reads `ito_features`.
+pub const FEATURES_MIN_APP_VERSION: [u64; 3] = [1, 9, 0];
 
 /// The export the SDK adds with the plugin's ABI version.
 const ABI_EXPORT: &str = "ito_abi_version";
@@ -57,8 +64,15 @@ const ABI_EXPORT: &str = "ito_abi_version";
 /// The export the SDK adds, from ABI 2, with the kinds the plugin serves as a bitmask.
 const KINDS_EXPORT: &str = "ito_supported_kinds";
 
+/// The export the SDK adds, from Ito 1.9, with the optional capabilities the plugin implements as
+/// a bitmask. Modules built before it have no such export and implement none.
+const FEATURES_EXPORT: &str = "ito_features";
+
 /// Media kinds by bit in `ito_supported_kinds`, as manifests name them.
 pub const KINDS: [&str; 3] = ["manga", "anime", "novel"];
+
+/// Capabilities by bit in `ito_features`, as manifests name them.
+pub const FEATURES: [&str; 5] = ["sync_push", "sync_pull", "actions", "pages", "user_origin"];
 
 /// The ABI a plugin built before `ito_abi_version` existed was built for.
 pub const UNVERSIONED_ABI: u32 = 1;
@@ -70,6 +84,8 @@ pub struct WasmInterface {
     pub abi_export: Option<u32>,
     /// The constant `ito_supported_kinds` returns, if the module exports it.
     pub kinds_export: Option<u32>,
+    /// The constant `ito_features` returns, if the module exports it.
+    pub features_export: Option<u32>,
     /// Whether the module has a start section, which runs code at instantiation, before the
     /// host has called any export.
     pub has_start_section: bool,
@@ -89,6 +105,8 @@ impl WasmInterface {
         let mut abi_export = None;
         let mut kinds_function = None;
         let mut kinds_export = None;
+        let mut features_function = None;
+        let mut features_export = None;
 
         for payload in Parser::new(0).parse_all(bytes) {
             match payload.context("Invalid WebAssembly module")? {
@@ -124,6 +142,7 @@ impl WasmInterface {
                             let (name, slot) = match export.name {
                                 ABI_EXPORT => (ABI_EXPORT, &mut abi_function),
                                 KINDS_EXPORT => (KINDS_EXPORT, &mut kinds_function),
+                                FEATURES_EXPORT => (FEATURES_EXPORT, &mut features_function),
                                 _ => continue,
                             };
                             require_nullary_i32(name, export.index, &function_types, &types)?;
@@ -139,6 +158,9 @@ impl WasmInterface {
                     if kinds_function == index {
                         kinds_export = Some(constant_result(&body, KINDS_EXPORT)?);
                     }
+                    if features_function == index {
+                        features_export = Some(constant_result(&body, FEATURES_EXPORT)?);
+                    }
                     defined_functions += 1;
                 }
                 Payload::StartSection { .. } => has_start_section = true,
@@ -152,10 +174,14 @@ impl WasmInterface {
         if kinds_function.is_some() && kinds_export.is_none() {
             bail!("{KINDS_EXPORT} must be defined in the module, not imported");
         }
+        if features_function.is_some() && features_export.is_none() {
+            bail!("{FEATURES_EXPORT} must be defined in the module, not imported");
+        }
         Ok(Self {
             imports,
             abi_export,
             kinds_export,
+            features_export,
             has_start_section,
         })
     }
@@ -226,6 +252,26 @@ impl WasmInterface {
         ))
     }
 
+    /// The capabilities the plugin implements, in `FEATURES` order, from `ito_features`. Empty for
+    /// a module without the export. Fails on a bit no capability is named for: a manifest can't
+    /// record it, and a newer packer is needed to.
+    pub fn features(&self) -> Result<Vec<&'static str>> {
+        let mask = self.features_export.unwrap_or(0);
+        let known = (1u32 << FEATURES.len()) - 1;
+        if mask & !known != 0 {
+            bail!(
+                "{FEATURES_EXPORT} sets bits this ito-pkg has no feature for ({:#b}); update ito-pkg",
+                mask & !known
+            );
+        }
+        Ok(FEATURES
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & 1 << bit != 0)
+            .map(|(_, feature)| *feature)
+            .collect())
+    }
+
     /// Imports no Ito host provides, as "module.name", sorted.
     pub fn unknown_imports(&self) -> Vec<String> {
         let unknown: BTreeSet<String> = self
@@ -251,6 +297,53 @@ impl WasmInterface {
             .collect();
         names.into_iter().collect()
     }
+}
+
+/// Fails when a package needs Ito 1.9 or later (it imports the clock or implements a feature) but
+/// its `min_app_version` allows an older app to install it. `imports` are "module.name" names.
+/// Packages that need nothing newer aren't looked at, so their version text is never parsed.
+pub fn require_min_app_version(
+    min_app_version: &str,
+    imports: &[String],
+    features: &[&str],
+) -> Result<()> {
+    let mut needs = Vec::new();
+    if imports.iter().any(|name| {
+        name.strip_prefix(CLOCK_MODULE)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }) {
+        needs.push(format!("imports the {CLOCK_MODULE} functions"));
+    }
+    if !features.is_empty() {
+        needs.push(format!("implements the features {}", features.join(", ")));
+    }
+    if needs.is_empty() {
+        return Ok(());
+    }
+    let [major, minor, patch] = FEATURES_MIN_APP_VERSION;
+    if parse_version(min_app_version)? < FEATURES_MIN_APP_VERSION {
+        bail!(
+            "The plugin {}, so min_app_version must be at least {major}.{minor}.{patch}, not \"{min_app_version}\"",
+            needs.join(" and ")
+        );
+    }
+    Ok(())
+}
+
+/// "1.9" or "1.9.0" as numbers, with missing parts zero and a "-pre" or "+build" suffix ignored.
+fn parse_version(text: &str) -> Result<[u64; 3]> {
+    let core = text.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = [0u64; 3];
+    for (index, part) in core.split('.').enumerate() {
+        let number = part
+            .parse::<u64>()
+            .ok()
+            .with_context(|| format!("min_app_version \"{text}\" is not a version number"))?;
+        if let Some(slot) = parts.get_mut(index) {
+            *slot = number;
+        }
+    }
+    Ok(parts)
 }
 
 /// Fails unless the function at `index` is `() -> i32`, the type hosts call `export` through.
@@ -282,8 +375,8 @@ fn require_nullary_i32(
     )
 }
 
-/// The value of a function whose body is a single `i32.const`, as the SDK's `ito_abi_version` and
-/// `ito_supported_kinds` are.
+/// The value of a function whose body is a single `i32.const`, as the SDK's `ito_abi_version`,
+/// `ito_supported_kinds` and `ito_features` are.
 fn constant_result(body: &FunctionBody, export: &str) -> Result<u32> {
     let mut operators = body
         .get_operators_reader()
@@ -541,5 +634,148 @@ mod tests {
         assert!(unversioned.require_abi(Some(1)).is_ok());
         assert!(unversioned.require_abi(Some(3)).is_err());
         Ok(())
+    }
+
+    const ITO_19: &str = r#"
+        (import "ito:core/clock" "now_v1" (func (result i64)))
+        (func (export "ito_abi_version") (result i32) i32.const 3)
+        (func (export "ito_supported_kinds") (result i32) i32.const 1)
+    "#;
+
+    #[test]
+    fn reads_the_features_a_plugin_implements() -> Result<()> {
+        let interface = module(&format!(
+            r#"{ITO_19} (func (export "ito_features") (result i32) i32.const 21)"#
+        ))?;
+        assert_eq!(interface.features_export, Some(21));
+        assert_eq!(
+            interface.features()?,
+            vec!["sync_push", "actions", "user_origin"]
+        );
+
+        let none = module(&format!(
+            r#"{ITO_19} (func (export "ito_features") (result i32) i32.const 0)"#
+        ))?;
+        assert!(none.features()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_without_the_features_export_implements_none() -> Result<()> {
+        let interface = module(ABI_3)?;
+        assert_eq!(interface.features_export, None);
+        assert!(interface.features()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_features_export_that_is_not_a_constant_is_rejected() {
+        let computed = module(
+            r#"
+            (global $g (mut i32) (i32.const 1))
+            (func (export "ito_features") (result i32) global.get $g)
+            "#,
+        );
+        assert!(computed.is_err());
+        let sum = module(
+            r#"(func (export "ito_features") (result i32) i32.const 1 i32.const 2 i32.add)"#,
+        );
+        assert!(sum.is_err());
+    }
+
+    #[test]
+    fn a_features_export_must_be_a_defined_nullary_i32_function() -> Result<()> {
+        let wrong_type = module(r#"(func (export "ito_features") (result i64) i64.const 1)"#);
+        assert!(wrong_type.is_err());
+        let parameter =
+            module(r#"(func (export "ito_features") (param i32) (result i32) i32.const 1)"#);
+        assert!(parameter.is_err());
+        let imported =
+            module(r#"(import "env" "f" (func (result i32))) (export "ito_features" (func 0))"#);
+        assert!(imported.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_feature_bit_with_no_name_is_refused() -> Result<()> {
+        let interface = module(r#"(func (export "ito_features") (result i32) i32.const 32)"#)?;
+        assert!(interface.features().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_clock_import_is_provided_and_others_in_its_module_are_not() -> Result<()> {
+        let bytes = wasm(ITO_19)?;
+        let interface = WasmInterface::inspect(&bytes, Some(3))?;
+        assert_eq!(interface.import_names(), vec!["ito:core/clock.now_v1"]);
+
+        let other = wasm(&format!(
+            r#"(import "ito:core/clock" "now_v2" (func (result i64))) {ABI_3}"#
+        ))?;
+        let error = WasmInterface::inspect(&other, None)
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|message| message.contains("ito:core/clock.now_v2"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_built_before_ito_1_9_reads_as_before() -> Result<()> {
+        let bytes = wasm(ABI_3)?;
+        let interface = WasmInterface::inspect(&bytes, Some(3))?;
+        assert!(interface.features()?.is_empty());
+        assert_eq!(interface.import_names(), vec!["ito:core/net.fetch_v2"]);
+        require_min_app_version("1.5.0", &interface.import_names(), &[])?;
+        // Nothing here needs 1.9, so the version text is not even read.
+        require_min_app_version("not a version", &interface.import_names(), &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_clock_import_needs_a_manifest_for_ito_1_9() {
+        let imports = vec!["ito:core/clock.now_v1".to_string()];
+        for old in ["1.8.0", "1.8.9", "1.0", "0.9.9", "1.8.0-beta"] {
+            let error = require_min_app_version(old, &imports, &[])
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                error.is_some_and(|message| message.contains("at least 1.9.0")),
+                "{old}"
+            );
+        }
+        for new in ["1.9.0", "1.9", "1.9.1", "1.10.0", "2.0.0", "1.9.0-beta"] {
+            assert!(require_min_app_version(new, &imports, &[]).is_ok(), "{new}");
+        }
+    }
+
+    #[test]
+    fn nonzero_features_need_a_manifest_for_ito_1_9() {
+        assert!(require_min_app_version("1.8.0", &[], &["pages"]).is_err());
+        assert!(require_min_app_version("1.9.0", &[], &["pages"]).is_ok());
+        assert!(require_min_app_version("1.8.0", &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn a_version_that_needs_checking_but_is_not_one_is_refused() {
+        let imports = vec!["ito:core/clock.now_v1".to_string()];
+        for bad in ["", "latest", "1.x", "1..0"] {
+            assert!(
+                require_min_app_version(bad, &imports, &[]).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_clock_module_counts_as_the_clock() {
+        let imports = vec![
+            "ito:core/clockwork.now_v1".to_string(),
+            "ito:core/net.fetch_v2".to_string(),
+        ];
+        assert!(require_min_app_version("1.5.0", &imports, &[]).is_ok());
     }
 }

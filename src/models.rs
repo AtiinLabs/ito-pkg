@@ -62,6 +62,11 @@ pub struct PluginManifest {
     /// with the functions they provide before downloading the plugin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imports: Option<Vec<String>>,
+    /// The optional capabilities the plugin implements (`sync_push`, `sync_pull`, `actions`,
+    /// `pages`, `user_origin`), from the module's `ito_features` export. Written by `pack`, and
+    /// absent when the plugin implements none; Ito reads the module itself as authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
 }
 
 impl PluginManifest {
@@ -103,6 +108,8 @@ pub struct RepoPackage {
     pub sdk: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imports: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

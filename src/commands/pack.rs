@@ -1,5 +1,5 @@
 use crate::models::{CargoLock, CargoToml, PluginManifest};
-use crate::wasm::WasmInterface;
+use crate::wasm::{WasmInterface, require_min_app_version};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs::File;
@@ -76,6 +76,15 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
         );
     }
     manifest.imports = Some(interface.import_names());
+    let features = interface.features()?;
+    manifest.features = (!features.is_empty())
+        .then(|| features.iter().map(|feature| feature.to_string()).collect());
+    require_min_app_version(
+        &manifest.min_app_version,
+        &interface.import_names(),
+        &features,
+    )
+    .with_context(|| format!("Refusing to package {}", wasm_file.display()))?;
     manifest.sdk = sdk_version(&plugin_dir, &plugin_name)?;
 
     let final_manifest_content =
