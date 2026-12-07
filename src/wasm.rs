@@ -72,7 +72,16 @@ const FEATURES_EXPORT: &str = "ito_features";
 pub const KINDS: [&str; 3] = ["manga", "anime", "novel"];
 
 /// Capabilities by bit in `ito_features`, as manifests name them.
-pub const FEATURES: [&str; 5] = ["sync_push", "sync_pull", "actions", "pages", "user_origin"];
+pub const FEATURES: [&str; 8] = [
+    "sync_push",
+    "sync_pull",
+    "actions",
+    "pages",
+    "user_origin",
+    "action_inputs",
+    "action_host_steps",
+    "sync_categories_scoped",
+];
 
 /// The ABI a plugin built before `ito_abi_version` existed was built for.
 pub const UNVERSIONED_ABI: u32 = 1;
@@ -657,6 +666,19 @@ mod tests {
             r#"{ITO_19} (func (export "ito_features") (result i32) i32.const 0)"#
         ))?;
         assert!(none.features()?.is_empty());
+
+        let amended = module(&format!(
+            r#"{ITO_19} (func (export "ito_features") (result i32) i32.const 228)"#
+        ))?;
+        assert_eq!(
+            amended.features()?,
+            vec![
+                "actions",
+                "action_inputs",
+                "action_host_steps",
+                "sync_categories_scoped"
+            ]
+        );
         Ok(())
     }
 
@@ -698,7 +720,7 @@ mod tests {
 
     #[test]
     fn a_feature_bit_with_no_name_is_refused() -> Result<()> {
-        let interface = module(r#"(func (export "ito_features") (result i32) i32.const 32)"#)?;
+        let interface = module(r#"(func (export "ito_features") (result i32) i32.const 256)"#)?;
         assert!(interface.features().is_err());
         Ok(())
     }

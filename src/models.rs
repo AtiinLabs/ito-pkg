@@ -63,7 +63,8 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imports: Option<Vec<String>>,
     /// The optional capabilities the plugin implements (`sync_push`, `sync_pull`, `actions`,
-    /// `pages`, `user_origin`), from the module's `ito_features` export. Written by `pack`, and
+    /// `pages`, `user_origin`, `action_inputs`, `action_host_steps`, `sync_categories_scoped`),
+    /// from the module's `ito_features` export. Written by `pack`, and
     /// absent when the plugin implements none; Ito reads the module itself as authoritative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
