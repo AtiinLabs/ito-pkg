@@ -1,5 +1,5 @@
 use crate::models::PluginManifest;
-use crate::wasm::WasmInterface;
+use crate::wasm::{WasmInterface, require_min_app_version};
 use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -80,6 +80,22 @@ fn verify_archive<R: Read + Seek>(reader: R, expected_abi: Option<u32>) -> Resul
             .kinds()
             .context("Verification failed: Invalid main.wasm")?,
     )?;
+    let features = interface
+        .features()
+        .context("Verification failed: Invalid main.wasm")?;
+    let listed: Vec<&str> = manifest
+        .features
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    if listed != features {
+        bail!(
+            "Verification failed: manifest features {listed:?} don't match main.wasm's {features:?}"
+        );
+    }
+    require_min_app_version(&manifest.min_app_version, imports, &features)
+        .context("Verification failed")?;
 
     tracing::info!(
         "Plugin {} v{} verified successfully (ABI {}).",
@@ -286,6 +302,102 @@ mod tests {
     #[test]
     fn a_package_without_its_module_is_refused() -> Result<()> {
         assert!(verify_archive(package(&manifest_json(), None)?, None).is_err());
+        Ok(())
+    }
+
+    const WASM_19: &str = r#"
+        (import "ito:core/clock" "now_v1" (func (result i64)))
+        (func (export "ito_abi_version") (result i32) i32.const 3)
+        (func (export "ito_supported_kinds") (result i32) i32.const 1)
+        (func (export "ito_features") (result i32) i32.const 12)
+    "#;
+
+    fn manifest_19() -> serde_json::Value {
+        let mut manifest = manifest_json();
+        manifest["min_app_version"] = "1.9.0".into();
+        manifest["imports"] = serde_json::json!(["ito:core/clock.now_v1"]);
+        manifest["features"] = serde_json::json!(["actions", "pages"]);
+        manifest
+    }
+
+    #[test]
+    fn a_package_whose_features_match_its_module_verifies() -> Result<()> {
+        verify_archive(package(&manifest_19(), Some(WASM_19))?, Some(3))?;
+
+        // A module with the export but no features is recorded without the field.
+        let wasm = WASM_19.replace("i32.const 12", "i32.const 0");
+        let mut manifest = manifest_19();
+        manifest
+            .as_object_mut()
+            .map(|fields| fields.remove("features"));
+        verify_archive(package(&manifest, Some(&wasm))?, None)?;
+        manifest["features"] = serde_json::json!([]);
+        verify_archive(package(&manifest, Some(&wasm))?, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_manifest_must_record_the_modules_features() -> Result<()> {
+        let mut missing = manifest_19();
+        missing
+            .as_object_mut()
+            .map(|fields| fields.remove("features"));
+        assert!(refusal(&missing, WASM_19, None)?.contains("features"));
+
+        for wrong in [
+            serde_json::json!(["actions"]),
+            serde_json::json!(["pages", "actions"]),
+            serde_json::json!(["actions", "pages", "sync_push"]),
+        ] {
+            let mut manifest = manifest_19();
+            manifest["features"] = wrong;
+            let message = refusal(&manifest, WASM_19, None)?;
+            assert!(message.contains("manifest features"), "{message}");
+        }
+
+        // The module without features can't be listed as having some.
+        let mut invented = manifest_json();
+        invented["features"] = serde_json::json!(["pages"]);
+        assert!(refusal(&invented, WASM, None)?.contains("manifest features"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_with_features_or_the_clock_needs_a_1_9_manifest() -> Result<()> {
+        let mut old = manifest_19();
+        old["min_app_version"] = "1.8.0".into();
+        let message = refusal(&old, WASM_19, None)?;
+        assert!(message.contains("at least 1.9.0"), "{message}");
+
+        let clock_only = WASM_19.replace("i32.const 12", "i32.const 0");
+        let mut manifest = manifest_19();
+        manifest
+            .as_object_mut()
+            .map(|fields| fields.remove("features"));
+        manifest["min_app_version"] = "1.8.0".into();
+        assert!(refusal(&manifest, &clock_only, None)?.contains("at least 1.9.0"));
+
+        let features_only =
+            format!("{WASM} (func (export \"ito_features\") (result i32) i32.const 1)");
+        let mut manifest = manifest_json();
+        manifest["features"] = serde_json::json!(["sync_push"]);
+        assert!(refusal(&manifest, &features_only, None)?.contains("at least 1.9.0"));
+        manifest["min_app_version"] = "1.9.0".into();
+        verify_archive(package(&manifest, Some(&features_only))?, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_with_a_computed_features_export_is_refused() -> Result<()> {
+        let wasm = format!(
+            r#"{WASM} (global $g (mut i32) (i32.const 1))
+            (func (export "ito_features") (result i32) global.get $g)"#
+        );
+        let message = refusal(&manifest_json(), &wasm, None)?;
+        assert!(
+            message.contains("ito_features must return a constant"),
+            "{message}"
+        );
         Ok(())
     }
 }
