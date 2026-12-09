@@ -40,6 +40,11 @@ Navigate to your plugin directory and implement the required trait methods in `s
 
 To give your plugin an icon, place an optional `icon.png` in the project root.
 
+To show a line under your plugin's name in Ito's plugin lists, add an optional `summary` to
+`manifest.json`, such as `"summary": "Comics and manga server"`. It must be one line of at most
+80 characters with no leading or trailing spaces; `pack` and `verify` refuse anything else.
+`repo` copies it into the index. Ito shows it as written and doesn't translate it.
+
 ### 3. Package the Plugin
 
 Compile your plugin to WebAssembly and bundle it into an `.ito` file.

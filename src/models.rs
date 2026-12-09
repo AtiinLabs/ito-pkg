@@ -1,4 +1,72 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+/// The most characters a summary may have, so it fits one row under the plugin's name in Ito.
+pub const MAX_SUMMARY_CHARS: usize = 80;
+
+/// A one-line description of what a plugin connects to, such as "Comics and manga server".
+///
+/// Ito shows it under the plugin's name as written and never translates it. Construction checks
+/// that it is one trimmed, non-empty line of at most [`MAX_SUMMARY_CHARS`] characters, so a
+/// manifest or index holding any other value fails to load.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub struct Summary(String);
+
+impl TryFrom<String> for Summary {
+    type Error = SummaryError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty() {
+            return Err(SummaryError::Empty);
+        }
+        if value.trim() != value {
+            return Err(SummaryError::SurroundingWhitespace);
+        }
+        if value.chars().any(char::is_control) {
+            return Err(SummaryError::ControlCharacter);
+        }
+        let chars = value.chars().count();
+        if chars > MAX_SUMMARY_CHARS {
+            return Err(SummaryError::TooLong { chars });
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<Summary> for String {
+    fn from(summary: Summary) -> Self {
+        summary.0
+    }
+}
+
+/// Why a manifest's `summary` was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryError {
+    Empty,
+    SurroundingWhitespace,
+    ControlCharacter,
+    TooLong { chars: usize },
+}
+
+impl fmt::Display for SummaryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("summary is empty; leave it out instead"),
+            Self::SurroundingWhitespace => f.write_str("summary starts or ends with whitespace"),
+            Self::ControlCharacter => {
+                f.write_str("summary must be one line without control characters")
+            }
+            Self::TooLong { chars } => write!(
+                f,
+                "summary has {chars} characters; the most is {MAX_SUMMARY_CHARS}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SummaryError {}
 
 #[derive(Deserialize, Debug)]
 pub struct CargoToml {
@@ -48,6 +116,10 @@ pub struct PluginManifest {
     pub kinds: Option<Vec<String>>,
     pub author: Option<String>,
     pub description: Option<String>,
+    /// One line shown under the plugin's name in Ito's plugin lists. Optional; copied into the
+    /// repository index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
     pub tags: Option<Vec<String>>,
     pub archived: Option<bool>,
     pub archived_reason: Option<String>,
@@ -100,6 +172,8 @@ pub struct RepoPackage {
     pub plugin_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
     pub archived: Option<bool>,
     pub archived_reason: Option<String>,
     pub archived_date: Option<String>,
@@ -163,5 +237,52 @@ mod tests {
         assert_eq!(written["type"], "anime");
         assert_eq!(written["kinds"], serde_json::json!(["anime"]));
         Ok(())
+    }
+
+    fn with_summary(summary: &str) -> Result<PluginManifest, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "P", "version": "1.0.0", "min_app_version": "1.0.0",
+            "type": "manga", "summary": summary
+        }))
+    }
+
+    #[test]
+    fn a_one_line_summary_is_kept_and_written_back() -> Result<(), serde_json::Error> {
+        let manifest = with_summary("Comics and manga server")?;
+        let written: serde_json::Value = serde_json::to_value(&manifest)?;
+        assert_eq!(written["summary"], "Comics and manga server");
+
+        // The limit counts characters, not bytes.
+        assert!(with_summary(&"漫".repeat(MAX_SUMMARY_CHARS)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_manifest_without_a_summary_writes_none() -> Result<(), serde_json::Error> {
+        let json = r#"{"id": "p", "name": "P", "version": "1.0.0", "min_app_version": "1.0.0", "type": "manga"}"#;
+        let manifest: PluginManifest = serde_json::from_str(json)?;
+        assert!(serde_json::to_value(&manifest)?.get("summary").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_summary_that_is_not_one_short_trimmed_line_is_refused() {
+        let too_long = "a".repeat(MAX_SUMMARY_CHARS + 1);
+        for (summary, reason) in [
+            ("", "empty"),
+            (" Comics", "whitespace"),
+            ("Comics ", "whitespace"),
+            ("Comics\nand manga", "one line"),
+            ("Comics\tand manga", "one line"),
+            (too_long.as_str(), "81 characters"),
+        ] {
+            let error = with_summary(summary).err().map(|error| error.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|message| message.contains(reason)),
+                "{summary:?} gave {error:?}, expected a refusal mentioning {reason:?}"
+            );
+        }
     }
 }
