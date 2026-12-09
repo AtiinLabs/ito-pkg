@@ -141,6 +141,7 @@ pub fn build_repo(
                 sha256: sha256_hash,
                 plugin_type: manifest.plugin_type.clone(),
                 kinds: manifest.kinds.clone(),
+                summary: manifest.summary.clone(),
                 abi: manifest.abi,
                 sdk: manifest.sdk.clone(),
                 imports: manifest.imports.clone(),
@@ -269,6 +270,31 @@ mod tests {
         let index: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(output.join("index.json"))?)?;
         assert_eq!(index["packages"][0]["abi"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_packages_summary_is_indexed_and_an_absent_one_is_not() -> Result<()> {
+        let scratch = Scratch::new("repo-summary")?;
+        let (input, output) = (scratch.0.join("in"), scratch.0.join("out"));
+        std::fs::create_dir_all(&input)?;
+        let mut summarized = manifest("a", Some(3));
+        summarized["summary"] = "Comics and manga server".into();
+        write_package(&input, "a", &summarized)?;
+        write_package(&input, "b", &manifest("b", Some(3)))?;
+
+        build_repo(input, output.clone(), "R", "https://example.test", "d")?;
+
+        let index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(output.join("index.min.json"))?)?;
+        for package in index["packages"].as_array().into_iter().flatten() {
+            match package["id"].as_str() {
+                Some("a") => assert_eq!(package["summary"], "Comics and manga server"),
+                Some("b") => assert!(package.get("summary").is_none()),
+                other => panic!("unexpected package {other:?}"),
+            }
+        }
+        assert_eq!(index["packages"].as_array().map(Vec::len), Some(2));
         Ok(())
     }
 
