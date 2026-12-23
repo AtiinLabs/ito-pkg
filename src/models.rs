@@ -1,6 +1,85 @@
 use std::fmt;
+use std::str::FromStr;
 
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+/// A dotted numeric version such as `2.10.0`, compared component by component as numbers, so
+/// `2.10.0` is above `2.9.0`. Missing trailing components count as zero: `2.1` equals `2.1.0`.
+///
+/// Unlike the lenient parser the minimum-version check uses, this one refuses anything that isn't
+/// digits and dots, because it decides which version is newest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(Vec<u64>);
+
+impl FromStr for Version {
+    type Err = VersionError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = text
+            .split('.')
+            .map(|part| {
+                if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                part.parse::<u64>().ok()
+            })
+            .collect::<Option<Vec<u64>>>()
+            .ok_or_else(|| VersionError {
+                text: text.to_string(),
+            })?;
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        Ok(Self(parts))
+    }
+}
+
+impl fmt::Display for Version {
+    /// At least three components, so `2.1` prints as `2.1.0`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = self.0.iter().copied().chain(std::iter::repeat(0));
+        for index in 0..self.0.len().max(3) {
+            if index > 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{}", parts.next().unwrap_or_default())?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Version {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Version {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// A version that isn't dot-separated whole numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionError {
+    text: String,
+}
+
+impl fmt::Display for VersionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "\"{}\" is not a dotted version number such as 1.2.3",
+            self.text
+        )
+    }
+}
+
+impl std::error::Error for VersionError {}
 
 /// The most characters a summary may have, so it fits one row under the plugin's name in Ito.
 pub const MAX_SUMMARY_CHARS: usize = 80;
@@ -99,6 +178,11 @@ pub struct PluginManifest {
     pub name: String,
     pub version: String, // String instead of Int to match semver
     pub min_app_version: String,
+    /// The oldest version of this plugin that still works, such as "2.4.4". Set it when a site
+    /// change breaks every older release: `repo` and `pack-compatible` then never serve those.
+    /// Author metadata, so it stays out of the repository index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_working_version: Option<Version>,
     pub url: Option<String>,
     #[serde(rename = "sourceUrl")]
     pub source_url: Option<String>,
@@ -143,6 +227,26 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
+    /// Fails when `oldest_working_version` is above `version`, since no release could then work.
+    pub fn check_oldest_working_version(&self) -> Result<()> {
+        let Some(oldest) = &self.oldest_working_version else {
+            return Ok(());
+        };
+        let version: Version = self.version.parse().with_context(|| {
+            format!(
+                "version {:?} can't be compared with oldest_working_version",
+                self.version
+            )
+        })?;
+        if *oldest > version {
+            bail!(
+                "oldest_working_version {oldest} is above the plugin's version {}",
+                self.version
+            );
+        }
+        Ok(())
+    }
+
     /// Records the kinds the module serves. `type` stays the author's primary kind when it is one
     /// of them, and becomes the first otherwise.
     pub fn set_kinds(&mut self, kinds: &[&str]) {
@@ -157,6 +261,25 @@ impl PluginManifest {
         }
         self.kinds = Some(kinds.iter().map(|kind| kind.to_string()).collect());
     }
+}
+
+/// One installable release of a package: the fields that differ between versions.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct RepoVersion {
+    pub version: String,
+    pub min_app_version: String,
+    pub download_url: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imports: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -185,6 +308,10 @@ pub struct RepoPackage {
     pub imports: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
+    /// Every served version, newest first, including the one in the fields above. Left out when
+    /// only one version is served. The fields above are what apps that predate this list install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Vec<RepoVersion>>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -284,5 +411,77 @@ mod tests {
                 "{summary:?} gave {error:?}, expected a refusal mentioning {reason:?}"
             );
         }
+    }
+
+    #[test]
+    fn versions_compare_as_numbers_per_component() -> anyhow::Result<()> {
+        let parse = |text: &str| text.parse::<Version>();
+        assert!(parse("2.10.0")? > parse("2.9.0")?);
+        assert!(parse("2.9.12")? < parse("2.10")?);
+        assert!(parse("1.0.1")? > parse("1.0")?);
+        assert_eq!(parse("2.1")?, parse("2.1.0")?);
+        assert_eq!(parse("2.1")?.to_string(), "2.1.0");
+        assert_eq!(parse("1.2.3.4")?.to_string(), "1.2.3.4");
+        Ok(())
+    }
+
+    #[test]
+    fn versions_must_be_dotted_numbers() {
+        for text in [
+            "",
+            "1.",
+            ".1",
+            "1..2",
+            "1.2-beta",
+            "v1.2",
+            "1.2+3",
+            "1.x",
+            "-1",
+            " 1",
+            "1.2.99999999999999999999",
+        ] {
+            assert!(
+                text.parse::<Version>().is_err(),
+                "{text:?} should be refused"
+            );
+        }
+    }
+
+    fn with_oldest_working(oldest: &str) -> Result<PluginManifest, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "P", "version": "2.5.0", "min_app_version": "1.0.0",
+            "type": "manga", "oldest_working_version": oldest
+        }))
+    }
+
+    #[test]
+    fn oldest_working_version_is_a_dotted_version_not_above_the_version() -> anyhow::Result<()> {
+        assert!(
+            with_oldest_working("2.4.4")?
+                .check_oldest_working_version()
+                .is_ok()
+        );
+        assert!(
+            with_oldest_working("2.5.0")?
+                .check_oldest_working_version()
+                .is_ok()
+        );
+        assert!(
+            with_oldest_working("2.10.0")?
+                .check_oldest_working_version()
+                .is_err()
+        );
+        assert!(with_oldest_working("2.4-beta").is_err());
+        let written = serde_json::to_value(with_oldest_working("2.4.4")?)?;
+        assert_eq!(written["oldest_working_version"], "2.4.4");
+        let none: PluginManifest = serde_json::from_str(
+            r#"{"id": "p", "name": "P", "version": "1.0.0", "min_app_version": "1.0.0", "type": "manga"}"#,
+        )?;
+        assert!(
+            serde_json::to_value(&none)?
+                .get("oldest_working_version")
+                .is_none()
+        );
+        Ok(())
     }
 }

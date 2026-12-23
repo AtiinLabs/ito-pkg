@@ -46,6 +46,9 @@ fn verify_archive<R: Read + Seek>(reader: R, expected_abi: Option<u32>) -> Resul
 
     let manifest: PluginManifest = serde_json::from_str(&manifest_str)
         .context("Verification failed: Invalid manifest JSON")?;
+    manifest
+        .check_oldest_working_version()
+        .context("Verification failed")?;
     drop(manifest_file);
 
     let mut wasm = Vec::new();

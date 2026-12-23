@@ -1,3 +1,4 @@
+use crate::models::Version;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -42,6 +43,24 @@ pub enum Commands {
         #[arg(long, value_name = "ABI")]
         expect_abi: Option<u32>,
     },
+    /// Build the older plugin versions that apps below the current Ito still need
+    PackCompatible {
+        /// Directory holding the plugin directories (each with Cargo.toml and manifest.json)
+        #[arg(long)]
+        plugins: PathBuf,
+        /// Directory to write `<id>-v<version>.ito` files into (not needed with --dry-run)
+        #[arg(long, required_unless_present = "dry_run")]
+        output: Option<PathBuf>,
+        /// The oldest Ito version that must still be able to install every plugin
+        #[arg(long, value_name = "X.Y.Z")]
+        oldest_app_version: Version,
+        /// Fail unless every module is built for this ABI version [env: ITO_EXPECTED_ABI]
+        #[arg(long, value_name = "ABI")]
+        expect_abi: Option<u32>,
+        /// Print the versions that would be built, one per line, and build nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Verify an .ito plugin
     Verify {
         /// Path to the .ito file
@@ -70,6 +89,10 @@ pub enum Commands {
             default_value = "Community sourced and maintained plugins for Ito."
         )]
         description: String,
+        /// Make the top-level version of each plugin the newest one this Ito version can run,
+        /// for apps that predate the `versions` list. Defaults to the newest version.
+        #[arg(long, value_name = "X.Y.Z")]
+        legacy_app_version: Option<Version>,
     },
     /// Serve a directory over HTTP (for dev usage)
     Serve {

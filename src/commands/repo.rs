@@ -1,13 +1,14 @@
-use crate::models::{PluginManifest, RepoIndex, RepoPackage};
+use crate::models::{PluginManifest, RepoIndex, RepoPackage, RepoVersion, Version};
 use crate::wasm::require_min_app_version;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-/// The manifest of an `.ito` file, or None if it can't be read; the build below warns about those.
-fn read_manifest(path: &Path) -> Option<PluginManifest> {
+/// The manifest of an `.ito` file, or None if it can't be read; callers warn about those.
+pub fn read_manifest(path: &Path) -> Option<PluginManifest> {
     let mut archive = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
     let mut manifest_file = archive.by_name("manifest.json").ok()?;
     let mut content = String::new();
@@ -15,17 +16,86 @@ fn read_manifest(path: &Path) -> Option<PluginManifest> {
     serde_json::from_str(&content).ok()
 }
 
-/// Fails if any package in `input` has a manifest without an `abi`, or one that needs Ito 1.9
-/// (it imports the clock or lists features) while allowing an older app to install it.
-fn require_publishable_packages(input: &Path) -> Result<()> {
+/// An `.ito` file read for the index.
+#[derive(Debug)]
+struct Package {
+    path: PathBuf,
+    manifest: PluginManifest,
+    sha256: String,
+}
+
+impl Package {
+    fn file_name(&self) -> String {
+        format!("{}-v{}.ito", self.manifest.id, self.manifest.version)
+    }
+
+    fn repo_version(&self) -> RepoVersion {
+        let manifest = &self.manifest;
+        RepoVersion {
+            version: manifest.version.clone(),
+            min_app_version: manifest.min_app_version.clone(),
+            download_url: format!("packages/{}", self.file_name()),
+            sha256: self.sha256.clone(),
+            abi: manifest.abi,
+            sdk: manifest.sdk.clone(),
+            imports: manifest.imports.clone(),
+            kinds: manifest.kinds.clone(),
+            features: manifest.features.clone(),
+        }
+    }
+}
+
+/// Reads every `.ito` file in `input`, in file name order. Files that aren't packages are
+/// skipped with a warning.
+fn load_packages(input: &Path) -> Result<Vec<Package>> {
+    let mut paths = Vec::new();
     for entry in std::fs::read_dir(input).context("Failed to read input directory")? {
         let path = entry.context("Failed to read directory entry")?.path();
-        if path.extension().is_none_or(|ext| ext != "ito") {
-            continue;
+        if path.extension().is_some_and(|ext| ext == "ito") {
+            paths.push(path);
         }
-        let Some(manifest) = read_manifest(&path) else {
-            continue;
+    }
+    paths.sort();
+
+    let mut packages = Vec::new();
+    for path in paths {
+        tracing::info!("Processing {:?}", path);
+        let buffer = std::fs::read(&path).context("Failed to read .ito file")?;
+        let sha256 = hex::encode(Sha256::digest(&buffer));
+        let mut archive = match zip::ZipArchive::new(std::io::Cursor::new(buffer)) {
+            Ok(archive) => archive,
+            Err(_) => {
+                tracing::warn!("Could not read {:?} as ZIP.", path);
+                continue;
+            }
         };
+        let mut manifest_file = match archive.by_name("manifest.json") {
+            Ok(file) => file,
+            Err(_) => {
+                tracing::warn!("manifest.json not found in {:?}", path);
+                continue;
+            }
+        };
+        let mut content = String::new();
+        manifest_file
+            .read_to_string(&mut content)
+            .context("Failed to read manifest.json")?;
+        match serde_json::from_str(&content) {
+            Ok(manifest) => packages.push(Package {
+                path,
+                manifest,
+                sha256,
+            }),
+            Err(error) => tracing::warn!("Invalid manifest in {:?}: {}", path, error),
+        }
+    }
+    Ok(packages)
+}
+
+/// Fails if any package has a manifest without an `abi`, or one that needs Ito 1.9 (it imports
+/// the clock or lists features) while allowing an older app to install it.
+fn require_publishable(packages: &[Package]) -> Result<()> {
+    for Package { path, manifest, .. } in packages {
         if manifest.abi.is_none() {
             bail!("{path:?} has a manifest without an abi; build it with `ito-pkg pack`");
         }
@@ -41,8 +111,125 @@ fn require_publishable_packages(input: &Path) -> Result<()> {
             &features,
         )
         .with_context(|| format!("{path:?} can't be published"))?;
+        manifest
+            .check_oldest_working_version()
+            .with_context(|| format!("{path:?} can't be published"))?;
     }
     Ok(())
+}
+
+/// The versions of one plugin id that the index serves.
+#[derive(Debug)]
+struct Served {
+    /// Newest first. Never empty.
+    packages: Vec<Package>,
+    /// The index in `packages` that apps predating `versions` install.
+    legacy: usize,
+}
+
+/// A package paired with its parsed version, for sorting.
+struct Numbered {
+    version: Version,
+    package: Package,
+}
+
+fn parse_version(text: &str, package: &Package) -> Result<Version> {
+    text.parse().with_context(|| {
+        format!(
+            "{:?}: version {}, so it can't be compared with the other versions of {}",
+            package.path, text, package.manifest.id
+        )
+    })
+}
+
+/// Groups packages by id, in id order, and chooses which versions to serve.
+///
+/// An id with several packages is sorted newest first; two with the same version are refused, and
+/// any older than the newest one's `oldest_working_version` are dropped. Versions are parsed only
+/// when something needs them compared: several packages for an id, or `legacy_app_version`.
+fn plan_served(
+    packages: Vec<Package>,
+    legacy_app_version: Option<&Version>,
+) -> Result<Vec<Served>> {
+    let mut by_id: BTreeMap<String, Vec<Package>> = BTreeMap::new();
+    for package in packages {
+        by_id
+            .entry(package.manifest.id.clone())
+            .or_default()
+            .push(package);
+    }
+
+    let mut served = Vec::new();
+    for (id, group) in by_id {
+        if group.len() == 1 && legacy_app_version.is_none() {
+            served.push(Served {
+                packages: group,
+                legacy: 0,
+            });
+            continue;
+        }
+
+        let mut numbered = group
+            .into_iter()
+            .map(|package| {
+                Ok(Numbered {
+                    version: parse_version(&package.manifest.version, &package)?,
+                    package,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        numbered.sort_by(|a, b| b.version.cmp(&a.version));
+        for pair in numbered.windows(2) {
+            if let [newer, older] = pair
+                && newer.version == older.version
+            {
+                bail!(
+                    "{id} {} is in both {:?} and {:?}",
+                    older.package.manifest.version,
+                    newer.package.path,
+                    older.package.path
+                );
+            }
+        }
+        if let Some(oldest) = numbered
+            .first()
+            .and_then(|newest| newest.package.manifest.oldest_working_version.clone())
+        {
+            numbered.retain(|entry| {
+                let keep = entry.version >= oldest;
+                if !keep {
+                    tracing::info!(
+                        "Not serving {id} {}: the newest version says the oldest working one is {oldest}",
+                        entry.package.manifest.version
+                    );
+                }
+                keep
+            });
+        }
+
+        let mut legacy = 0;
+        if let Some(app) = legacy_app_version
+            && numbered.len() > 1
+        {
+            for (index, entry) in numbered.iter().enumerate() {
+                let minimum: Version = entry
+                    .package
+                    .manifest
+                    .min_app_version
+                    .parse()
+                    .with_context(|| format!("{:?}: min_app_version", entry.package.path))?;
+                if minimum <= *app {
+                    legacy = index;
+                    break;
+                }
+            }
+        }
+        served.push(Served {
+            packages: numbered.into_iter().map(|entry| entry.package).collect(),
+            legacy,
+        });
+    }
+    Ok(served)
 }
 
 pub fn build_repo(
@@ -51,9 +238,12 @@ pub fn build_repo(
     name: &str,
     url: &str,
     description: &str,
+    legacy_app_version: Option<&Version>,
 ) -> Result<()> {
     // Refuse before writing anything, so a refusal leaves no partial repository.
-    require_publishable_packages(&input)?;
+    let packages = load_packages(&input)?;
+    require_publishable(&packages)?;
+    let served = plan_served(packages, legacy_app_version)?;
 
     if !output.exists() {
         std::fs::create_dir_all(&output).context("Failed to create output directory")?;
@@ -65,92 +255,49 @@ pub fn build_repo(
     std::fs::create_dir_all(&icons_dir).context("Failed to create icons directory")?;
 
     let mut repo_packages = Vec::new();
-
-    let entries = std::fs::read_dir(&input).context("Failed to read input directory")?;
-    for entry in entries {
-        let entry = entry.context("Failed to read directory entry")?;
-        let path = entry.path();
-
-        if path.extension().is_some_and(|ext| ext == "ito") {
-            tracing::info!("Processing {:?}", path);
-
-            let mut file = File::open(&path).context("Failed to open .ito file")?;
-            let mut buffer = Vec::new();
-            file.read_to_end(&mut buffer)
-                .context("Failed to read .ito file")?;
-
-            // Hash the .ito file
-            let mut hasher = Sha256::new();
-            hasher.update(&buffer);
-            let result = hasher.finalize();
-            let sha256_hash = hex::encode(result);
-
-            // Extract manifest and icon
-            let file_for_zip = File::open(&path).context("Failed to reopen .ito file for ZIP")?;
-            let mut archive = match zip::ZipArchive::new(file_for_zip) {
-                Ok(a) => a,
-                Err(_) => {
-                    tracing::warn!("Could not read {:?} as ZIP.", path);
-                    continue;
-                }
-            };
-
-            let manifest: PluginManifest = {
-                let mut manifest_file = match archive.by_name("manifest.json") {
-                    Ok(f) => f,
-                    Err(_) => {
-                        tracing::warn!("manifest.json not found in {:?}", path);
-                        continue;
-                    }
-                };
-                let mut s = String::new();
-                manifest_file
-                    .read_to_string(&mut s)
-                    .context("Failed to read manifest.json")?;
-                match serde_json::from_str(&s) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::warn!("Invalid manifest in {:?}: {}", path, e);
-                        continue;
-                    }
-                }
-            };
-
-            let pkg_filename = format!("{}-v{}.ito", manifest.id, manifest.version);
-            let dest_pkg_path = packages_dir.join(&pkg_filename);
-            std::fs::copy(&path, &dest_pkg_path).context("Failed to copy .ito file")?;
-
-            let mut icon_url = None;
-            if let Ok(mut icon_file) = archive.by_name("icon.png") {
-                let icon_filename = format!("{}-v{}.png", manifest.id, manifest.version);
-                let dest_icon_path = icons_dir.join(&icon_filename);
-                let mut out_icon =
-                    File::create(&dest_icon_path).context("Failed to create icon file")?;
-                std::io::copy(&mut icon_file, &mut out_icon)
-                    .context("Failed to copy icon content")?;
-                icon_url = Some(format!("icons/{}", icon_filename));
-            }
-
-            repo_packages.push(RepoPackage {
-                id: manifest.id,
-                name: manifest.name,
-                version: manifest.version,
-                min_app_version: manifest.min_app_version,
-                download_url: format!("packages/{}", pkg_filename),
-                icon_url,
-                sha256: sha256_hash,
-                plugin_type: manifest.plugin_type.clone(),
-                kinds: manifest.kinds.clone(),
-                summary: manifest.summary.clone(),
-                abi: manifest.abi,
-                sdk: manifest.sdk.clone(),
-                imports: manifest.imports.clone(),
-                features: manifest.features.clone(),
-                archived: manifest.archived,
-                archived_reason: manifest.archived_reason.clone(),
-                archived_date: manifest.archived_date.clone(),
-            });
+    for Served { packages, legacy } in served {
+        for package in &packages {
+            std::fs::copy(&package.path, packages_dir.join(package.file_name()))
+                .context("Failed to copy .ito file")?;
         }
+        let (Some(newest), Some(installed)) = (packages.first(), packages.get(legacy)) else {
+            continue;
+        };
+
+        let mut icon_url = None;
+        let file = File::open(&newest.path).context("Failed to reopen .ito file for ZIP")?;
+        let mut archive = zip::ZipArchive::new(file).context("Failed to reopen .ito file")?;
+        if let Ok(mut icon_file) = archive.by_name("icon.png") {
+            let icon_filename = format!("{}-v{}.png", newest.manifest.id, newest.manifest.version);
+            let mut out_icon = File::create(icons_dir.join(&icon_filename))
+                .context("Failed to create icon file")?;
+            std::io::copy(&mut icon_file, &mut out_icon).context("Failed to copy icon content")?;
+            icon_url = Some(format!("icons/{icon_filename}"));
+        }
+
+        let manifest = &newest.manifest;
+        let installed = installed.repo_version();
+        repo_packages.push(RepoPackage {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            version: installed.version,
+            min_app_version: installed.min_app_version,
+            download_url: installed.download_url,
+            icon_url,
+            sha256: installed.sha256,
+            plugin_type: manifest.plugin_type.clone(),
+            kinds: installed.kinds,
+            summary: manifest.summary.clone(),
+            abi: installed.abi,
+            sdk: installed.sdk,
+            imports: installed.imports,
+            features: installed.features,
+            archived: manifest.archived,
+            archived_reason: manifest.archived_reason.clone(),
+            archived_date: manifest.archived_date.clone(),
+            versions: (packages.len() > 1)
+                .then(|| packages.iter().map(Package::repo_version).collect()),
+        });
     }
 
     let index = RepoIndex {
@@ -231,9 +378,16 @@ mod tests {
         std::fs::create_dir_all(&input)?;
         write_package(&input, "p", &manifest("p", None))?;
 
-        let error = build_repo(input, output.clone(), "R", "https://example.test", "d")
-            .err()
-            .map(|error| error.to_string());
+        let error = build_repo(
+            input,
+            output.clone(),
+            "R",
+            "https://example.test",
+            "d",
+            None,
+        )
+        .err()
+        .map(|error| error.to_string());
 
         assert!(
             error.is_some_and(|message| message.contains("abi")),
@@ -251,7 +405,17 @@ mod tests {
         write_package(&input, "a", &manifest("a", Some(3)))?;
         write_package(&input, "b", &manifest("b", None))?;
 
-        assert!(build_repo(input, output.clone(), "R", "https://example.test", "d").is_err());
+        assert!(
+            build_repo(
+                input,
+                output.clone(),
+                "R",
+                "https://example.test",
+                "d",
+                None
+            )
+            .is_err()
+        );
 
         // Whichever order the directory lists them in, the valid package is not copied either.
         assert!(!output.exists());
@@ -265,7 +429,14 @@ mod tests {
         std::fs::create_dir_all(&input)?;
         write_package(&input, "p", &manifest("p", Some(3)))?;
 
-        build_repo(input, output.clone(), "R", "https://example.test", "d")?;
+        build_repo(
+            input,
+            output.clone(),
+            "R",
+            "https://example.test",
+            "d",
+            None,
+        )?;
 
         let index: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(output.join("index.json"))?)?;
@@ -283,7 +454,14 @@ mod tests {
         write_package(&input, "a", &summarized)?;
         write_package(&input, "b", &manifest("b", Some(3)))?;
 
-        build_repo(input, output.clone(), "R", "https://example.test", "d")?;
+        build_repo(
+            input,
+            output.clone(),
+            "R",
+            "https://example.test",
+            "d",
+            None,
+        )?;
 
         let index: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(output.join("index.min.json"))?)?;
@@ -310,7 +488,14 @@ mod tests {
         write_package(&input, "a", &featured)?;
         write_package(&input, "b", &manifest("b", Some(3)))?;
 
-        build_repo(input, output.clone(), "R", "https://example.test", "d")?;
+        build_repo(
+            input,
+            output.clone(),
+            "R",
+            "https://example.test",
+            "d",
+            None,
+        )?;
 
         let index: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(output.join("index.json"))?)?;
@@ -345,6 +530,7 @@ mod tests {
             "R",
             "https://example.test",
             "d",
+            None,
         )
         .err()
         .map(|error| format!("{error:#}"));
@@ -358,8 +544,279 @@ mod tests {
         let mut featured = manifest("featured", Some(3));
         featured["features"] = serde_json::json!(["actions"]);
         write_package(&input, "featured", &featured)?;
-        assert!(build_repo(input, output.clone(), "R", "https://example.test", "d").is_err());
+        assert!(
+            build_repo(
+                input,
+                output.clone(),
+                "R",
+                "https://example.test",
+                "d",
+                None
+            )
+            .is_err()
+        );
         assert!(!output.exists());
+        Ok(())
+    }
+
+    fn versioned(id: &str, version: &str, min_app_version: &str) -> serde_json::Value {
+        let mut manifest = manifest(id, Some(3));
+        manifest["version"] = version.into();
+        manifest["min_app_version"] = min_app_version.into();
+        manifest["name"] = format!("{id} {version}").into();
+        manifest
+    }
+
+    /// Builds a repository from `(file name, manifest)` pairs and returns the index and the
+    /// output directory, or the error.
+    fn repo_of(
+        scratch: &Scratch,
+        packages: &[(&str, serde_json::Value)],
+        legacy: Option<&str>,
+    ) -> Result<(serde_json::Value, PathBuf)> {
+        let (input, output) = (scratch.0.join("in"), scratch.0.join("out"));
+        std::fs::create_dir_all(&input)?;
+        for (file, manifest) in packages {
+            write_package(&input, file, manifest)?;
+        }
+        let legacy = legacy.map(str::parse::<Version>).transpose()?;
+        build_repo(
+            input,
+            output.clone(),
+            "R",
+            "https://example.test",
+            "d",
+            legacy.as_ref(),
+        )?;
+        let index = serde_json::from_str(&std::fs::read_to_string(output.join("index.json"))?)?;
+        Ok((index, output))
+    }
+
+    fn version_list(package: &serde_json::Value) -> Vec<&str> {
+        package["versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["version"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn several_versions_of_one_id_become_one_package_newest_first() -> Result<()> {
+        let scratch = Scratch::new("repo-versions")?;
+        let mut newest = versioned("p", "2.10.0", "1.13.0");
+        newest["summary"] = "Newest summary".into();
+        let mut oldest = versioned("p", "1.0.0", "1.0.0");
+        oldest["summary"] = "Old summary".into();
+        oldest["abi"] = 2.into();
+        let (index, output) = repo_of(
+            &scratch,
+            &[
+                ("a", versioned("p", "2.9.0", "1.5.0")),
+                ("b", newest),
+                ("c", oldest),
+                ("other", versioned("o", "1.0.0", "1.5.0")),
+            ],
+            None,
+        )?;
+
+        let packages = index["packages"].as_array().into_iter().flatten();
+        let ids: Vec<_> = packages.clone().filter_map(|p| p["id"].as_str()).collect();
+        assert_eq!(ids, ["o", "p"], "packages are sorted by id");
+        let p = &index["packages"][1];
+        // 2.10.0 is above 2.9.0.
+        assert_eq!(version_list(p), ["2.10.0", "2.9.0", "1.0.0"]);
+        assert_eq!(p["version"], "2.10.0");
+        assert_eq!(p["min_app_version"], "1.13.0");
+        assert_eq!(p["download_url"], "packages/p-v2.10.0.ito");
+        assert_eq!(p["name"], "p 2.10.0");
+        assert_eq!(p["summary"], "Newest summary");
+        assert_eq!(p["versions"][2]["abi"], 2);
+        assert_eq!(p["versions"][2]["download_url"], "packages/p-v1.0.0.ito");
+        assert_eq!(p["versions"][0]["sha256"], p["sha256"]);
+        assert!(p["versions"][0].get("name").is_none());
+        assert!(p["versions"][0].get("summary").is_none());
+        // A package with one version has no list.
+        assert!(index["packages"][0].get("versions").is_none());
+        for file in ["p-v2.10.0", "p-v2.9.0", "p-v1.0.0", "o-v1.0.0"] {
+            assert!(output.join("packages").join(format!("{file}.ito")).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_apps_get_the_newest_version_they_can_run() -> Result<()> {
+        let packages = [
+            ("a", versioned("p", "3.0.0", "1.13.0")),
+            ("b", versioned("p", "2.0.0", "1.8.0")),
+            ("c", versioned("p", "1.0.0", "1.5.0")),
+        ];
+        for (legacy, installed) in [
+            (None, "3.0.0"),
+            (Some("1.13.0"), "3.0.0"),
+            (Some("1.12.9"), "2.0.0"),
+            (Some("1.8.0"), "2.0.0"),
+            (Some("1.7.0"), "1.0.0"),
+            // Nothing runs on this app, so the newest version is the answer.
+            (Some("1.0.0"), "3.0.0"),
+        ] {
+            let scratch = Scratch::new(&format!("repo-legacy-{}", legacy.unwrap_or("none")))?;
+            let (index, _) = repo_of(&scratch, &packages, legacy)?;
+            let p = &index["packages"][0];
+            assert_eq!(p["version"], installed, "legacy {legacy:?}");
+            assert_eq!(
+                p["name"], "p 3.0.0",
+                "the name always comes from the newest"
+            );
+            assert_eq!(version_list(p), ["3.0.0", "2.0.0", "1.0.0"]);
+            let entry = &p["versions"][version_list(p)
+                .iter()
+                .position(|v| *v == installed)
+                .unwrap_or(0)];
+            assert_eq!(
+                p["download_url"], entry["download_url"],
+                "legacy {legacy:?}"
+            );
+            assert_eq!(
+                p["min_app_version"], entry["min_app_version"],
+                "legacy {legacy:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_legacy_flag_on_a_single_version_changes_nothing() -> Result<()> {
+        let scratch = Scratch::new("repo-legacy-single")?;
+        let (index, _) = repo_of(
+            &scratch,
+            &[("a", versioned("p", "3.0.0", "1.13.0"))],
+            Some("1.0.0"),
+        )?;
+        assert_eq!(index["packages"][0]["version"], "3.0.0");
+        assert!(index["packages"][0].get("versions").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_same_version_twice_is_refused_naming_both_files_and_writes_nothing() -> Result<()> {
+        let scratch = Scratch::new("repo-duplicate")?;
+        let (input, output) = (scratch.0.join("in"), scratch.0.join("out"));
+        std::fs::create_dir_all(&input)?;
+        write_package(&input, "first", &versioned("p", "1.2.0", "1.5.0"))?;
+        write_package(&input, "second", &versioned("p", "1.2", "1.5.0"))?;
+        write_package(&input, "unrelated", &versioned("q", "1.0.0", "1.5.0"))?;
+
+        let error = build_repo(
+            input,
+            output.clone(),
+            "R",
+            "https://example.test",
+            "d",
+            None,
+        )
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+
+        assert!(
+            error.contains("first.ito") && error.contains("second.ito"),
+            "{error}"
+        );
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn oldest_working_version_drops_older_versions_and_stays_out_of_the_index() -> Result<()> {
+        let scratch = Scratch::new("repo-oldest-working")?;
+        let mut newest = versioned("p", "2.5.0", "1.13.0");
+        newest["oldest_working_version"] = "2.4.4".into();
+        let (index, output) = repo_of(
+            &scratch,
+            &[
+                ("a", newest),
+                ("b", versioned("p", "2.4.4", "1.8.0")),
+                ("c", versioned("p", "2.4.3", "1.5.0")),
+                ("d", versioned("p", "2.0.0", "1.0.0")),
+            ],
+            Some("1.0.0"),
+        )?;
+
+        let p = &index["packages"][0];
+        assert_eq!(version_list(p), ["2.5.0", "2.4.4"]);
+        // Both remaining versions need more than 1.0.0, so the newest is the answer.
+        assert_eq!(p["version"], "2.5.0");
+        assert!(!output.join("packages/p-v2.4.3.ito").exists());
+        assert!(!output.join("packages/p-v2.0.0.ito").exists());
+        let text = std::fs::read_to_string(output.join("index.json"))?;
+        assert!(!text.contains("oldest_working_version"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn oldest_working_version_on_an_older_package_does_not_drop_the_newer() -> Result<()> {
+        let scratch = Scratch::new("repo-oldest-working-older")?;
+        let mut older = versioned("p", "1.0.0", "1.0.0");
+        older["oldest_working_version"] = "1.0.0".into();
+        let (index, _) = repo_of(
+            &scratch,
+            &[("a", older), ("b", versioned("p", "2.0.0", "1.5.0"))],
+            None,
+        )?;
+        assert_eq!(version_list(&index["packages"][0]), ["2.0.0", "1.0.0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_oldest_working_version_above_the_version_is_refused() -> Result<()> {
+        let scratch = Scratch::new("repo-oldest-working-above")?;
+        let mut package = versioned("p", "2.0.0", "1.5.0");
+        package["oldest_working_version"] = "2.0.1".into();
+        let result = repo_of(&scratch, &[("a", package)], None);
+        assert!(result.is_err());
+        assert!(!scratch.0.join("out").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_version_matters_only_where_versions_are_compared() -> Result<()> {
+        // One package for the id and no legacy flag: nothing is compared.
+        let scratch = Scratch::new("repo-malformed-alone")?;
+        let (index, _) = repo_of(
+            &scratch,
+            &[("a", versioned("p", "2.0-beta", "1.5.0"))],
+            None,
+        )?;
+        assert_eq!(index["packages"][0]["version"], "2.0-beta");
+
+        let scratch = Scratch::new("repo-malformed-several")?;
+        let error = repo_of(
+            &scratch,
+            &[
+                ("a", versioned("p", "2.0-beta", "1.5.0")),
+                ("b", versioned("p", "1.0.0", "1.5.0")),
+            ],
+            None,
+        )
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+        assert!(
+            error.contains("a.ito") && error.contains("2.0-beta"),
+            "{error}"
+        );
+        assert!(!scratch.0.join("out").exists());
+
+        let scratch = Scratch::new("repo-malformed-flag")?;
+        assert!(
+            repo_of(
+                &scratch,
+                &[("a", versioned("p", "2.0-beta", "1.5.0"))],
+                Some("1.7.0")
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

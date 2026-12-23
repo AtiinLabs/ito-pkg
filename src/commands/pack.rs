@@ -8,7 +8,26 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zip::write::SimpleFileOptions;
 
+/// Where `pack` writes, when not the defaults.
+#[derive(Debug, Default)]
+pub struct PackDestination<'a> {
+    /// The `.ito` file to write. Defaults to `<crate name>.ito` in the plugin directory.
+    pub package: Option<&'a Path>,
+    /// Cargo's target directory for the build. Defaults to Cargo's own choice.
+    pub cargo_target_dir: Option<&'a Path>,
+}
+
 pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()> {
+    pack_plugin_to(&plugin_dir, expected_abi, &PackDestination::default())?;
+    Ok(())
+}
+
+/// Builds and packages the plugin in `plugin_dir`, returning the path of the `.ito` file.
+pub fn pack_plugin_to(
+    plugin_dir: &Path,
+    expected_abi: Option<u32>,
+    destination: &PackDestination<'_>,
+) -> Result<PathBuf> {
     let plugin_dir = plugin_dir
         .canonicalize()
         .context("Failed to canonicalize plugin directory path")?;
@@ -27,7 +46,12 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
     tracing::info!("Found plugin: {}", plugin_name);
 
     tracing::info!("Building plugin...");
-    let wasm_file = build_wasm(&plugin_dir, &cargo_toml_path, &plugin_name)?;
+    let wasm_file = build_wasm(
+        &plugin_dir,
+        &cargo_toml_path,
+        &plugin_name,
+        destination.cargo_target_dir,
+    )?;
 
     // Look for manifest.json
     let mut manifest_file = plugin_dir.join("manifest.json");
@@ -44,6 +68,7 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
         std::fs::read_to_string(&manifest_file).context("Failed to read manifest.json")?;
     let mut manifest = serde_json::from_str::<PluginManifest>(&manifest_content)
         .context("Invalid manifest.json format")?;
+    manifest.check_oldest_working_version()?;
 
     // The archive date is recorded in the package now but written back to the source manifest
     // only once the module has passed inspection, so a refused pack leaves the source untouched.
@@ -95,7 +120,10 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
             .context("Failed to write updated manifest.json back")?;
     }
 
-    let output_file = plugin_dir.join(format!("{}.ito", plugin_name));
+    let output_file = match destination.package {
+        Some(package) => package.to_path_buf(),
+        None => plugin_dir.join(format!("{}.ito", plugin_name)),
+    };
     tracing::info!("Creating package: {:?}", output_file);
 
     let file = File::create(&output_file).context("Failed to create output file")?;
@@ -131,7 +159,7 @@ pub fn pack_plugin(plugin_dir: PathBuf, expected_abi: Option<u32>) -> Result<()>
         "Successfully packaged plugin into {}!",
         output_file.display()
     );
-    Ok(())
+    Ok(output_file)
 }
 
 #[derive(Deserialize)]
@@ -151,11 +179,20 @@ struct CargoTarget {
     crate_types: Vec<String>,
 }
 
-fn build_wasm(plugin_dir: &Path, manifest_path: &Path, plugin_name: &str) -> Result<PathBuf> {
+fn build_wasm(
+    plugin_dir: &Path,
+    manifest_path: &Path,
+    plugin_name: &str,
+    cargo_target_dir: Option<&Path>,
+) -> Result<PathBuf> {
     let selected_manifest = manifest_path
         .canonicalize()
         .context("Failed to resolve the plugin Cargo.toml")?;
-    let mut cargo = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    if let Some(target_dir) = cargo_target_dir {
+        command.env("CARGO_TARGET_DIR", target_dir);
+    }
+    let mut cargo = command
         .args([
             "build",
             "--locked",
