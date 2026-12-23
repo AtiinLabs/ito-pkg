@@ -262,6 +262,41 @@ fn builds_the_old_version_skips_a_present_one_and_leaves_no_worktree() -> Result
 }
 
 #[test]
+fn prune_removes_packages_the_plan_no_longer_selects() -> Result<()> {
+    let fixture = fixture(LIB_OK)?;
+    fs::create_dir_all(&fixture.output)?;
+    let leftovers = [
+        "com.example.removed-v1.0.0.ito",
+        "com.example.foo-v2.0.0.ito",
+    ];
+    for name in leftovers {
+        fs::write(fixture.output.join(name), "from an earlier run")?;
+    }
+    fs::write(fixture.output.join("notes.txt"), "not a package")?;
+
+    // Without the flag nothing else in the directory is touched.
+    let output = run(&fixture.repo, &fixture.output, "1.7.0", &[])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(leftovers.iter().all(|n| fixture.output.join(n).exists()));
+
+    let output = run(&fixture.repo, &fixture.output, "1.7.0", &["--prune"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let mut left: Vec<String> = fs::read_dir(&fixture.output)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "com.example.bar-v1.0.0.ito",
+            "com.example.foo-v1.1.0.ito",
+            "notes.txt"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_failing_old_build_names_the_version_and_commit_and_cleans_up() -> Result<()> {
     let fixture = fixture("compile_error!(\"old site layout\");\n")?;
     let [_, _, foo_1_1_again, _] = &fixture.foo;

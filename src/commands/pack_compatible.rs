@@ -13,8 +13,9 @@ use std::process::Command;
 /// What `pack-compatible` does with the versions it selects.
 #[derive(Debug)]
 pub enum Mode {
-    /// Build them into the output directory, as `<id>-v<version>.ito`.
-    Build { output: PathBuf },
+    /// Build them into the output directory, as `<id>-v<version>.ito`. With `prune`, delete every
+    /// other package there first, so a reused directory holds only versions still needed.
+    Build { output: PathBuf, prune: bool },
     /// Print one line per version and build nothing.
     DryRun,
 }
@@ -40,6 +41,12 @@ struct Release {
     min_app_version: Version,
     /// The last commit at which this was the manifest's version.
     commit: String,
+}
+
+impl Release {
+    fn file_name(&self) -> String {
+        format!("{}-v{}.ito", self.id, self.version_text)
+    }
 }
 
 /// The fields of a manifest that history needs. Old manifests may lack or misspell the rest.
@@ -300,7 +307,7 @@ fn build_release(
     expected_abi: Option<u32>,
     scratch: &TempDir,
 ) -> Result<Built> {
-    let package = output.join(format!("{}-v{}.ito", release.id, release.version_text));
+    let package = output.join(release.file_name());
     if read_manifest(&package).is_some_and(|manifest| {
         manifest.id == release.id
             && manifest.version.parse().ok().as_ref() == Some(&release.version)
@@ -325,6 +332,29 @@ fn build_release(
     std::fs::copy(&built, &package)
         .with_context(|| format!("Failed to write {}", package.display()))?;
     Ok(Built::Packed)
+}
+
+/// Deletes the packages in `output` that `plans` doesn't select.
+fn prune_output(output: &Path, plans: &[PluginPlan]) -> Result<()> {
+    let needed: BTreeSet<String> = plans
+        .iter()
+        .flat_map(|plan| plan.releases.iter().map(Release::file_name))
+        .collect();
+    for entry in
+        std::fs::read_dir(output).with_context(|| format!("Failed to read {}", output.display()))?
+    {
+        let path = entry.context("Failed to read directory entry")?.path();
+        let selected = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| needed.contains(name));
+        if path.extension().is_some_and(|ext| ext == "ito") && !selected {
+            tracing::info!("Removing {}, which is no longer needed", path.display());
+            std::fs::remove_file(&path)
+                .with_context(|| format!("Failed to remove {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn plugin_dirs(plugins: &Path) -> Result<Vec<PathBuf>> {
@@ -380,7 +410,7 @@ pub fn pack_compatible(request: &Request) -> Result<()> {
         .map(|dir| plan_plugin(&top, dir, &request.oldest_app_version))
         .collect::<Result<Vec<_>>>()?;
 
-    let Mode::Build { output } = &request.mode else {
+    let Mode::Build { output, prune } = &request.mode else {
         for plan in &plans {
             for release in &plan.releases {
                 println!(
@@ -394,6 +424,9 @@ pub fn pack_compatible(request: &Request) -> Result<()> {
 
     std::fs::create_dir_all(output)
         .with_context(|| format!("Failed to create {}", output.display()))?;
+    if *prune {
+        prune_output(output, &plans)?;
+    }
     let scratch = TempDir::new()?;
     for plan in &plans {
         for release in &plan.releases {

@@ -57,6 +57,9 @@ pub enum Commands {
         /// Fail unless every module is built for this ABI version [env: ITO_EXPECTED_ABI]
         #[arg(long, value_name = "ABI")]
         expect_abi: Option<u32>,
+        /// Delete every other .ito file in --output, for a directory only this command writes to
+        #[arg(long)]
+        prune: bool,
         /// Print the versions that would be built, one per line, and build nothing
         #[arg(long)]
         dry_run: bool,

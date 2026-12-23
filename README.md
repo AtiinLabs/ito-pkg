@@ -113,7 +113,7 @@ package per id, sorted by id, with a `versions` list of every served version, ne
 when only one is served). Ito installs the newest version it can run. The top-level `version`,
 `min_app_version`, `download_url` and `sha256` are what older apps, which ignore `versions`,
 install: the newest version, or with `--legacy-app-version` the newest whose `min_app_version`
-is not above it. Versions compare numerically (`2.10.0` is above `2.9.0`). Two files with the
+is not above it. If there is none, it is the newest of those with the lowest `min_app_version`. Versions compare numerically (`2.10.0` is above `2.9.0`). Two files with the
 same id and version are an error. Versions older than the newest version's `oldest_working_version`
 are not served.
 
@@ -129,7 +129,7 @@ This generates:
 ### 6. Keep Older Versions Available
 
 ```bash
-ito-pkg pack-compatible --plugins plugins --output packages --oldest-app-version 1.7.0 [--expect-abi <n>] [--dry-run]
+ito-pkg pack-compatible --plugins plugins --output packages --oldest-app-version 1.7.0 [--expect-abi <n>] [--prune] [--dry-run]
 ```
 
 For each directory in `--plugins` with a `Cargo.toml` and `manifest.json`, this finds in git history
@@ -139,7 +139,8 @@ writes `<id>-v<version>.ito` to `--output`. It doesn't build the current version
 those. A version is needed when its `min_app_version` is below that of every newer version
 kept so far; the search ends once a kept version runs on `--oldest-app-version`. Versions below
 `oldest_working_version` are skipped, and a file already in `--output` for that id and version is
-not rebuilt. If an old version fails to build, the command fails and names it; set
+not rebuilt. With `--prune`, every other `.ito` file in `--output` is deleted, so a cached directory
+holds only what is still needed. If an old version fails to build, the command fails and names it; set
 `oldest_working_version` to stop serving it. `--dry-run` prints `<id> <version> <min app version> <commit>`
 per version and builds nothing.
 

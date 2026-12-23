@@ -211,6 +211,7 @@ fn plan_served(
         if let Some(app) = legacy_app_version
             && numbered.len() > 1
         {
+            let mut lowest: Option<Version> = None;
             for (index, entry) in numbered.iter().enumerate() {
                 let minimum: Version = entry
                     .package
@@ -218,10 +219,15 @@ fn plan_served(
                     .min_app_version
                     .parse()
                     .with_context(|| format!("{:?}: min_app_version", entry.package.path))?;
+                if lowest.as_ref().is_some_and(|lowest| minimum >= *lowest) {
+                    continue;
+                }
+                // When none runs on `app`, this ends on the version the most older apps can run.
+                legacy = index;
                 if minimum <= *app {
-                    legacy = index;
                     break;
                 }
+                lowest = Some(minimum);
             }
         }
         served.push(Served {
@@ -657,8 +663,8 @@ mod tests {
             (Some("1.12.9"), "2.0.0"),
             (Some("1.8.0"), "2.0.0"),
             (Some("1.7.0"), "1.0.0"),
-            // Nothing runs on this app, so the newest version is the answer.
-            (Some("1.0.0"), "3.0.0"),
+            // Nothing runs on this app; 1.0.0 is the one most other old apps can run.
+            (Some("1.0.0"), "1.0.0"),
         ] {
             let scratch = Scratch::new(&format!("repo-legacy-{}", legacy.unwrap_or("none")))?;
             let (index, _) = repo_of(&scratch, &packages, legacy)?;
@@ -745,8 +751,8 @@ mod tests {
 
         let p = &index["packages"][0];
         assert_eq!(version_list(p), ["2.5.0", "2.4.4"]);
-        // Both remaining versions need more than 1.0.0, so the newest is the answer.
-        assert_eq!(p["version"], "2.5.0");
+        // Both remaining versions need more than 1.0.0; 2.4.4 runs on more old apps.
+        assert_eq!(p["version"], "2.4.4");
         assert!(!output.join("packages/p-v2.4.3.ito").exists());
         assert!(!output.join("packages/p-v2.0.0.ito").exists());
         let text = std::fs::read_to_string(output.join("index.json"))?;

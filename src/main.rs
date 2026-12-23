@@ -22,13 +22,14 @@ fn main() -> Result<()> {
             output,
             oldest_app_version,
             expect_abi,
+            prune,
             dry_run,
         } => pack_compatible::pack_compatible(&pack_compatible::Request {
             plugins,
             oldest_app_version,
             expected_abi: cli::expected_abi(expect_abi)?,
             mode: match (dry_run, output) {
-                (false, Some(output)) => Mode::Build { output },
+                (false, Some(output)) => Mode::Build { output, prune },
                 _ => Mode::DryRun,
             },
         }),
