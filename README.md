@@ -45,6 +45,10 @@ To show a line under your plugin's name in Ito's plugin lists, add an optional `
 80 characters with no leading or trailing spaces; `pack` and `verify` refuse anything else.
 `repo` copies it into the index. Ito shows it as written and doesn't translate it.
 
+If a site change breaks every older release of your plugin, add an optional
+`"oldest_working_version": "2.4.4"` to `manifest.json`. It must be a dotted number
+not above `version`. `repo` and `pack-compatible` never serve versions below it. It isn't copied into the index.
+
 ### 3. Package the Plugin
 
 Compile your plugin to WebAssembly and bundle it into an `.ito` file.
@@ -101,8 +105,17 @@ mkdir plugins
 mv *.ito plugins/
 
 # Build the repository
-ito-pkg repo --input plugins --output public --url "http://localhost:8080"
+ito-pkg repo --input plugins --output public --url "http://localhost:8080" [--legacy-app-version <x.y.z>]
 ```
+
+`--input` may hold several versions of one plugin id (`<id>-v<version>.ito`). `repo` writes one
+package per id, sorted by id, with a `versions` list of every served version, newest first (left out
+when only one is served). Ito installs the newest version it can run. The top-level `version`,
+`min_app_version`, `download_url` and `sha256` are what older apps, which ignore `versions`,
+install: the newest version, or with `--legacy-app-version` the newest whose `min_app_version`
+is not above it. If there is none, it is the newest of those with the lowest `min_app_version`. Versions compare numerically (`2.10.0` is above `2.9.0`). Two files with the
+same id and version are an error. Versions older than the newest version's `oldest_working_version`
+are not served.
 
 This generates:
 - `public/index.json`: Repository index.
@@ -113,7 +126,27 @@ This generates:
 `repo` refuses any package whose manifest has no `abi`, so a package that was not built by
 `ito-pkg pack` can't reach the index.
 
-### 6. Serve the Repository
+### 6. Keep Older Versions Available
+
+```bash
+ito-pkg pack-compatible --plugins plugins --output packages --oldest-app-version 1.7.0 [--expect-abi <n>] [--prune] [--dry-run]
+```
+
+For each directory in `--plugins` with a `Cargo.toml` and `manifest.json`, this finds in git history
+(first-parent, so the repository must not be a shallow clone) the older versions that some Ito
+from `--oldest-app-version` up still needs, builds each in a temporary `git worktree`, and
+writes `<id>-v<version>.ito` to `--output`. It doesn't build the current versions; run `pack` for
+those. A version is needed when its `min_app_version` is below that of every newer version
+kept so far; the search ends once a kept version runs on `--oldest-app-version`. Versions below
+`oldest_working_version` are skipped, and a file already in `--output` for that id and version is
+not rebuilt. With `--prune`, every other `.ito` file in `--output` is deleted, so a cached directory
+holds only what is still needed. If an old version fails to build, the command fails and names it; set
+`oldest_working_version` to stop serving it. `--dry-run` prints `<id> <version> <min app version> <commit>`
+per version and builds nothing.
+
+Put the `.ito` files from `--output` next to the current ones and run `repo`.
+
+### 7. Serve the Repository
 
 Host your repository locally for testing.
 
